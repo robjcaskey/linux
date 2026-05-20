@@ -14,12 +14,19 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
 #include <linux/ethtool_netlink.h>
+#include <linux/if_ether.h>
+#include <linux/highmem.h>
+#include <linux/ip.h>
 #include <linux/kernel.h>
+#include <linux/math.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/slab.h>
+#include <linux/smp.h>
+#include <linux/tcp.h>
 #include <net/netdev_queues.h>
 #include <net/netdev_rx_queue.h>
 #include <net/page_pool/helpers.h>
@@ -31,11 +38,290 @@
 #include <net/udp_tunnel.h>
 #include <net/busy_poll.h>
 
+#include "../../../io_uring/zcrx.h"
 #include "netdevsim.h"
 
 MODULE_IMPORT_NS("NETDEV_INTERNAL");
 
-#define NSIM_RING_SIZE		256
+#define NSIM_RX_RING_SIZE_DEFAULT	256
+#define NSIM_RX_RING_SIZE_MIN		64
+#define NSIM_RX_RING_SIZE_MAX		65536
+#define NSIM_NAPI_DELAY_US_DEFAULT	5
+#define NSIM_NAPI_DELAY_US_MAX		100000
+
+static u32 nsim_rx_ring_size(const struct netdevsim *ns)
+{
+	u32 size = READ_ONCE(ns->fastpath_rx_ring_size);
+
+	if (!size)
+		size = NSIM_RX_RING_SIZE_DEFAULT;
+
+	return clamp_t(u32, size, NSIM_RX_RING_SIZE_MIN,
+		       NSIM_RX_RING_SIZE_MAX);
+}
+
+static u32 nsim_napi_delay_us(const struct netdevsim *ns)
+{
+	return min_t(u32, READ_ONCE(ns->fastpath_napi_delay_us),
+		     NSIM_NAPI_DELAY_US_MAX);
+}
+
+static bool nsim_tcp_dport(struct sk_buff *skb, u16 *dport)
+{
+	unsigned int nhoff, thoff;
+	struct tcphdr *th;
+
+	if (skb->protocol != htons(ETH_P_IP))
+		return false;
+
+	nhoff = skb_network_offset(skb);
+	if (!pskb_may_pull(skb, nhoff + sizeof(struct iphdr)))
+		return false;
+	if (ip_hdr(skb)->version != 4 || ip_hdr(skb)->protocol != IPPROTO_TCP)
+		return false;
+
+	thoff = nhoff + ip_hdrlen(skb);
+	if (!pskb_may_pull(skb, thoff + sizeof(struct tcphdr)))
+		return false;
+
+	th = (struct tcphdr *)(skb->data + thoff);
+	*dport = ntohs(th->dest);
+	return true;
+}
+
+static u16 nsim_select_rx_queue(struct netdevsim *rx_ns, struct sk_buff *skb)
+{
+	struct net_device *rx_dev = rx_ns->netdev;
+	u16 qcount = READ_ONCE(rx_dev->real_num_rx_queues);
+	u16 rxq = skb_get_queue_mapping(skb);
+
+	if (!qcount)
+		qcount = rx_dev->num_rx_queues;
+	if (!qcount)
+		return 0;
+
+	if (READ_ONCE(rx_ns->fastpath_rx_force_queue)) {
+		rxq = READ_ONCE(rx_ns->fastpath_rx_queue);
+	} else if (READ_ONCE(rx_ns->fastpath_rx_dport_hash)) {
+		u16 dport;
+
+		if (nsim_tcp_dport(skb, &dport))
+			rxq = (u16)(dport - READ_ONCE(rx_ns->fastpath_rx_dport_base));
+	} else if (READ_ONCE(rx_ns->fastpath_rx_5tuple_hash)) {
+		u32 hash = skb_get_hash(skb);
+
+		if (hash)
+			rxq = reciprocal_scale(hash, qcount);
+	}
+
+	if (rxq >= qcount)
+		rxq %= qcount;
+
+	skb_set_queue_mapping(skb, rxq);
+	return rxq;
+}
+
+static u16 nsim_select_tx_queue(struct netdevsim *ns, struct sk_buff *skb)
+{
+	struct net_device *dev = ns->netdev;
+	u16 qcount = READ_ONCE(dev->real_num_tx_queues);
+	u16 txq = skb_get_queue_mapping(skb);
+
+	if (!qcount)
+		qcount = dev->num_tx_queues;
+	if (!qcount)
+		return 0;
+
+	if (READ_ONCE(ns->fastpath_tx_5tuple_hash)) {
+		u32 hash = skb_get_hash(skb);
+
+		if (hash)
+			txq = reciprocal_scale(hash, qcount);
+	}
+
+	if (txq >= qcount)
+		txq %= qcount;
+
+	skb_set_queue_mapping(skb, txq);
+	return txq;
+}
+
+static struct page *nsim_zcrx_iov_page(const struct net_iov *niov)
+{
+	struct io_zcrx_area *area;
+	unsigned int pages_per_niov;
+
+	if (niov->type != NET_IOV_IOURING)
+		return NULL;
+
+	area = container_of(net_iov_owner(niov), struct io_zcrx_area, nia);
+	if (area->mem.is_dmabuf || area->ifq->niov_shift < PAGE_SHIFT)
+		return NULL;
+
+	pages_per_niov = 1U << (area->ifq->niov_shift - PAGE_SHIFT);
+	return area->mem.pages[net_iov_idx(niov) * pages_per_niov];
+}
+
+static int nsim_zcrx_vdma_copy(netmem_ref netmem, const struct sk_buff *skb,
+			       unsigned int offset, unsigned int len)
+{
+	struct net_iov *niov = netmem_to_net_iov(netmem);
+	struct page *page = nsim_zcrx_iov_page(niov);
+	void *dst;
+	int ret;
+
+	if (!page)
+		return -EOPNOTSUPP;
+
+	dst = kmap_local_page(page);
+	ret = skb_copy_bits(skb, offset, dst, len);
+	kunmap_local(dst);
+	return ret;
+}
+
+static void nsim_tx_zcopy_complete(struct netdevsim *tx_ns, struct sk_buff *skb,
+				   unsigned int bytes, bool success)
+{
+	if (!skb_zcopy(skb))
+		return;
+
+	skb_zcopy_downgrade_managed(skb);
+	skb_zcopy_clear(skb, success);
+
+	if (success) {
+		tx_ns->fastpath_tx_zcopy_hw_packets++;
+		tx_ns->fastpath_tx_zcopy_hw_bytes += bytes;
+	}
+}
+
+static int nsim_zcrx_vdma_payload(struct netdevsim *rx_ns, struct nsim_rq *rq,
+				  struct sk_buff *nskb,
+				  const struct sk_buff *skb,
+				  unsigned int payload_off,
+				  unsigned int payload_len)
+{
+	bool nocopy = READ_ONCE(rx_ns->zcrx_rx_payload_nocopy);
+	unsigned int copied = 0;
+	int frag = 0;
+
+	while (copied < payload_len) {
+		unsigned int frag_len = min_t(unsigned int, payload_len - copied,
+					      PAGE_SIZE);
+		netmem_ref netmem;
+
+		if (frag >= MAX_SKB_FRAGS)
+			return -EMSGSIZE;
+
+		netmem = page_pool_dev_alloc_netmems(rq->page_pool);
+		if (!netmem) {
+			rx_ns->zcrx_rx_vdma_alloc_fails++;
+			return -ENOMEM;
+		}
+		if (!netmem_is_net_iov(netmem)) {
+			rx_ns->zcrx_rx_vdma_no_iov++;
+			page_pool_put_full_netmem(rq->page_pool, netmem, false);
+			return -EOPNOTSUPP;
+		}
+
+		if (!nocopy) {
+			int ret;
+
+			ret = nsim_zcrx_vdma_copy(netmem, skb,
+						  payload_off + copied,
+						  frag_len);
+			if (ret) {
+				rx_ns->zcrx_rx_vdma_copy_fails++;
+				page_pool_put_full_netmem(rq->page_pool, netmem,
+							  false);
+				return ret;
+			}
+		}
+
+		skb_add_rx_frag_netmem(nskb, frag, netmem, 0, frag_len,
+				       PAGE_SIZE);
+		copied += frag_len;
+		frag++;
+	}
+
+	rx_ns->zcrx_rx_vdma_packets++;
+	rx_ns->zcrx_rx_vdma_bytes += payload_len;
+	if (nocopy) {
+		rx_ns->zcrx_rx_vdma_nocopy_packets++;
+		rx_ns->zcrx_rx_vdma_nocopy_bytes += payload_len;
+	}
+	return 0;
+}
+
+static struct sk_buff *
+nsim_zcrx_replace_payload(struct netdevsim *tx_ns, struct netdevsim *rx_ns,
+			  struct nsim_rq *rq, struct sk_buff *skb)
+{
+	unsigned int thoff, hdr_len, payload_len;
+	struct sk_buff *nskb;
+	struct tcphdr *th;
+	int ret;
+
+	if (!READ_ONCE(rx_ns->zcrx_rx_netmem) || !rq->page_pool)
+		return skb;
+	if (skb->protocol != htons(ETH_P_IP))
+		return skb;
+	if (!pskb_may_pull(skb, sizeof(struct iphdr)))
+		return skb;
+	if (ip_hdr(skb)->version != 4 || ip_hdr(skb)->protocol != IPPROTO_TCP)
+		return skb;
+
+	skb_probe_transport_header(skb);
+	thoff = skb_transport_offset(skb);
+	if (!pskb_may_pull(skb, thoff + sizeof(struct tcphdr)))
+		return skb;
+
+	th = (struct tcphdr *)(skb->data + thoff);
+	hdr_len = thoff + th->doff * 4;
+	if (th->doff < 5 || hdr_len > skb->len)
+		return skb;
+	if (!pskb_may_pull(skb, hdr_len))
+		return skb;
+
+	payload_len = skb->len - hdr_len;
+	if (!payload_len)
+		return skb;
+
+	nskb = alloc_skb(NET_SKB_PAD + NET_IP_ALIGN + hdr_len, GFP_ATOMIC);
+	if (!nskb)
+		return skb;
+
+	skb_reserve(nskb, NET_SKB_PAD + NET_IP_ALIGN);
+	skb_put_data(nskb, skb->data, hdr_len);
+	nskb->dev = skb->dev;
+	nskb->protocol = skb->protocol;
+	nskb->pkt_type = skb->pkt_type;
+	nskb->priority = skb->priority;
+	nskb->mark = skb->mark;
+	nskb->skb_iif = skb->skb_iif;
+	nskb->ip_summed = CHECKSUM_UNNECESSARY;
+	nskb->csum_level = 0;
+	skb_copy_queue_mapping(nskb, skb);
+	skb_reset_network_header(nskb);
+	skb_set_transport_header(nskb, thoff);
+
+	ret = nsim_zcrx_vdma_payload(rx_ns, rq, nskb, skb, hdr_len,
+				     payload_len);
+	if (ret) {
+		rx_ns->zcrx_rx_vdma_drops++;
+		kfree_skb(nskb);
+		return skb;
+	}
+
+	rx_ns->zcrx_rx_netmem_packets++;
+	rx_ns->zcrx_rx_netmem_bytes += payload_len;
+
+	if (READ_ONCE(tx_ns->fastpath_tx_zcopy_hw_complete))
+		nsim_tx_zcopy_complete(tx_ns, skb, payload_len, true);
+	else
+		nsim_tx_zcopy_complete(tx_ns, skb, payload_len, false);
+	consume_skb(skb);
+	return nskb;
+}
 
 static void nsim_start_peer_tx_queue(struct net_device *dev, struct nsim_rq *rq)
 {
@@ -70,6 +356,11 @@ static void nsim_stop_tx_queue(struct net_device *tx_dev,
 			       struct nsim_rq *rq,
 			       u16 idx)
 {
+	struct netdevsim *rx_ns = netdev_priv(rx_dev);
+	u32 ring_size = nsim_rx_ring_size(rx_ns);
+	u32 pending = skb_queue_len(&rq->skb_queue);
+	u32 avail = pending >= ring_size ? 0 : ring_size - pending;
+
 	/* If different queues size, do not stop, since it is not
 	 * easy to find which TX queue is mapped here
 	 */
@@ -77,27 +368,148 @@ static void nsim_stop_tx_queue(struct net_device *tx_dev,
 		return;
 
 	/* rq is the queue on the receive side */
-	netif_subqueue_try_stop(tx_dev, idx,
-				NSIM_RING_SIZE - skb_queue_len(&rq->skb_queue),
-				NSIM_RING_SIZE / 2);
+	netif_subqueue_try_stop(tx_dev, idx, avail, ring_size / 2);
+}
+
+static void nsim_rq_stats_rx(struct nsim_rq *rq, unsigned int bytes)
+{
+	u64_stats_update_begin(&rq->syncp);
+	u64_stats_inc(&rq->rx_packets);
+	u64_stats_add(&rq->rx_bytes, bytes);
+	u64_stats_update_end(&rq->syncp);
+}
+
+static void nsim_rq_stats_drop(struct nsim_rq *rq, unsigned int drops)
+{
+	u64_stats_update_begin(&rq->syncp);
+	u64_stats_add(&rq->rx_drops, drops);
+	u64_stats_update_end(&rq->syncp);
+}
+
+static void nsim_txq_stats_tx(struct netdevsim *ns, u16 txq, unsigned int bytes)
+{
+	struct net_device *dev = ns->netdev;
+	struct nsim_txq_stats *stats;
+
+	if (!ns->txq_stats || txq >= dev->real_num_tx_queues)
+		return;
+
+	stats = &ns->txq_stats[txq];
+	u64_stats_update_begin(&stats->syncp);
+	u64_stats_inc(&stats->tx_packets);
+	u64_stats_add(&stats->tx_bytes, bytes);
+	u64_stats_update_end(&stats->syncp);
+}
+
+static void nsim_txq_stats_drop(struct netdevsim *ns, u16 txq, unsigned int drops)
+{
+	struct net_device *dev = ns->netdev;
+	struct nsim_txq_stats *stats;
+
+	if (!ns->txq_stats || txq >= dev->real_num_tx_queues)
+		return;
+
+	stats = &ns->txq_stats[txq];
+	u64_stats_update_begin(&stats->syncp);
+	u64_stats_add(&stats->tx_drops, drops);
+	u64_stats_update_end(&stats->syncp);
+}
+
+static void nsim_napi_schedule_csd(void *info)
+{
+	__napi_schedule_irqoff(info);
+}
+
+static unsigned int nsim_napi_target_cpu(struct netdevsim *ns, u16 rxq)
+{
+	u32 stride = max_t(u32, READ_ONCE(ns->fastpath_napi_cpu_stride), 1);
+	u32 base = READ_ONCE(ns->fastpath_napi_cpu_base);
+	unsigned int online = num_online_cpus();
+	unsigned int idx, cpu;
+
+	if (!online)
+		return raw_smp_processor_id();
+
+	idx = (base + rxq * stride) % online;
+	cpu = cpumask_nth(idx, cpu_online_mask);
+	if (cpu >= nr_cpu_ids)
+		return raw_smp_processor_id();
+
+	return cpu;
+}
+
+static void nsim_schedule_napi(struct netdevsim *ns, struct nsim_rq *rq,
+			       u16 rxq)
+{
+	unsigned int cpu;
+	int err;
+
+	if (napi_if_scheduled_mark_missed(&rq->napi)) {
+		ns->fastpath_napi_schedule_misses++;
+		return;
+	}
+	if (unlikely(!napi_schedule_prep(&rq->napi)))
+		return;
+
+	if (!READ_ONCE(ns->fastpath_napi_cpu_affinity)) {
+		ns->fastpath_napi_local_schedules++;
+		__napi_schedule(&rq->napi);
+		return;
+	}
+
+	cpu = nsim_napi_target_cpu(ns, rxq);
+	if (cpu != raw_smp_processor_id() && cpu_online(cpu)) {
+		err = smp_call_function_single_async(cpu, &rq->napi_csd);
+		if (!err) {
+			ns->fastpath_napi_remote_schedules++;
+			return;
+		}
+	}
+
+	ns->fastpath_napi_local_schedules++;
+	__napi_schedule(&rq->napi);
 }
 
 static int nsim_napi_rx(struct net_device *tx_dev, struct net_device *rx_dev,
 			struct nsim_rq *rq, struct sk_buff *skb)
 {
-	if (skb_queue_len(&rq->skb_queue) > NSIM_RING_SIZE) {
+	struct netdevsim *rx_ns = netdev_priv(rx_dev);
+	u32 ring_size = nsim_rx_ring_size(rx_ns);
+
+	if (skb_queue_len(&rq->skb_queue) >= ring_size) {
+		nsim_rq_stats_drop(rq, 1);
 		dev_kfree_skb_any(skb);
 		return NET_RX_DROP;
 	}
 
+	nsim_rq_stats_rx(rq, skb->len);
 	skb_queue_tail(&rq->skb_queue, skb);
 
 	/* Stop the peer TX queue avoiding dropping packets later */
-	if (skb_queue_len(&rq->skb_queue) >= NSIM_RING_SIZE)
+	if (skb_queue_len(&rq->skb_queue) >= ring_size)
 		nsim_stop_tx_queue(tx_dev, rx_dev, rq,
 				   skb_get_queue_mapping(skb));
 
 	return NET_RX_SUCCESS;
+}
+
+static struct sk_buff *nsim_tx_zcopy_complete_full_copy(struct netdevsim *tx_ns,
+							struct sk_buff *skb)
+{
+	struct sk_buff *rx_skb;
+
+	if (!READ_ONCE(tx_ns->fastpath_tx_zcopy_hw_complete) || !skb_zcopy(skb))
+		return skb;
+
+	rx_skb = skb_copy(skb, GFP_ATOMIC);
+	if (!rx_skb)
+		return skb;
+
+	nsim_tx_zcopy_complete(tx_ns, skb, skb->len, true);
+	tx_ns->fastpath_tx_zcopy_full_copy_packets++;
+	tx_ns->fastpath_tx_zcopy_full_copy_bytes += skb->len;
+	consume_skb(skb);
+	return rx_skb;
 }
 
 static int nsim_forward_skb(struct net_device *tx_dev,
@@ -106,8 +518,14 @@ static int nsim_forward_skb(struct net_device *tx_dev,
 			    struct nsim_rq *rq,
 			    struct skb_ext *psp_ext)
 {
+	struct netdevsim *tx_ns = netdev_priv(tx_dev);
+	struct netdevsim *rx_ns = netdev_priv(rx_dev);
 	int ret;
 
+	/* Direct netdevsim forwarding feeds TX skbs into the local RX stack.
+	 * Fixed io_uring SEND_ZC uses managed frag refs, which are valid for
+	 * TX completion but not for RX orphan/copy paths.
+	 */
 	ret = __dev_forward_skb(rx_dev, skb);
 	if (ret) {
 		if (psp_ext)
@@ -116,6 +534,10 @@ static int nsim_forward_skb(struct net_device *tx_dev,
 	}
 
 	nsim_psp_handle_ext(skb, psp_ext);
+	skb = nsim_zcrx_replace_payload(tx_ns, rx_ns, rq, skb);
+	skb = nsim_tx_zcopy_complete_full_copy(tx_ns, skb);
+
+	skb_zcopy_downgrade_managed(skb);
 
 	return nsim_napi_rx(tx_dev, rx_dev, rq, skb);
 }
@@ -129,9 +551,11 @@ static netdev_tx_t nsim_start_xmit(struct sk_buff *skb, struct net_device *dev)
 	struct netdevsim *peer_ns;
 	struct netdev_config *cfg;
 	struct nsim_rq *rq;
+	u16 txq;
 	int rxq;
 	int dr;
 
+	txq = nsim_select_tx_queue(ns, skb);
 	rcu_read_lock();
 	if (!nsim_ipsec_tx(ns, skb))
 		goto out_drop_any;
@@ -151,9 +575,7 @@ static netdev_tx_t nsim_start_xmit(struct sk_buff *skb, struct net_device *dev)
 	if (dr)
 		goto out_drop_free;
 
-	rxq = skb_get_queue_mapping(skb);
-	if (rxq >= peer_dev->num_rx_queues)
-		rxq = rxq % peer_dev->num_rx_queues;
+	rxq = nsim_select_rx_queue(peer_ns, skb);
 	rq = peer_ns->rq[rxq];
 
 	cfg = peer_dev->cfg;
@@ -168,10 +590,18 @@ static netdev_tx_t nsim_start_xmit(struct sk_buff *skb, struct net_device *dev)
 				      skb, rq, psp_ext) == NET_RX_DROP))
 		goto out_drop_cnt;
 
-	if (!hrtimer_active(&rq->napi_timer))
-		hrtimer_start(&rq->napi_timer, us_to_ktime(5), HRTIMER_MODE_REL);
+	if (!hrtimer_active(&rq->napi_timer)) {
+		u32 delay_us = nsim_napi_delay_us(peer_ns);
+
+		if (delay_us)
+			hrtimer_start(&rq->napi_timer, us_to_ktime(delay_us),
+				      HRTIMER_MODE_REL);
+		else
+			nsim_schedule_napi(peer_ns, rq, rxq);
+	}
 
 	rcu_read_unlock();
+	nsim_txq_stats_tx(ns, txq, len);
 	dev_dstats_tx_add(dev, len);
 	return NETDEV_TX_OK;
 
@@ -181,6 +611,7 @@ out_drop_free:
 	kfree_skb_reason(skb, dr);
 out_drop_cnt:
 	rcu_read_unlock();
+	nsim_txq_stats_drop(ns, txq, 1);
 	dev_dstats_tx_dropped(dev);
 	return NETDEV_TX_OK;
 }
@@ -462,18 +893,37 @@ static int nsim_poll(struct napi_struct *napi, int budget)
 	return done;
 }
 
-static int nsim_create_page_pool(struct page_pool **p, struct napi_struct *napi)
+static struct device *nsim_queue_get_dma_dev(struct net_device *dev, int idx)
 {
+	if (idx < 0 || idx >= dev->real_num_rx_queues)
+		return NULL;
+
+	return &dev->dev;
+}
+
+static int nsim_create_page_pool(struct page_pool **p, struct net_device *dev,
+				 struct napi_struct *napi,
+				 struct netdev_queue_config *qcfg,
+				 int queue_idx)
+{
+	unsigned int rx_page_size = qcfg->rx_page_size ?: PAGE_SIZE;
+	struct netdevsim *ns = netdev_priv(dev);
 	struct page_pool_params params = {
-		.order = 0,
-		.pool_size = NSIM_RING_SIZE,
+		.order = get_order(rx_page_size),
+		.pool_size = nsim_rx_ring_size(ns),
 		.nid = NUMA_NO_NODE,
-		.dev = &napi->dev->dev,
+		.dev = nsim_queue_get_dma_dev(dev, queue_idx),
 		.napi = napi,
-		.dma_dir = DMA_BIDIRECTIONAL,
-		.netdev = napi->dev,
+		.dma_dir = DMA_FROM_DEVICE,
+		.max_len = rx_page_size,
+		.netdev = dev,
+		.queue_idx = queue_idx,
 	};
 	struct page_pool *pool;
+
+	if (netif_rxq_has_unreadable_mp(dev, queue_idx))
+		params.flags |= PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV |
+				PP_FLAG_ALLOW_UNREADABLE_NETMEM;
 
 	pool = page_pool_create(&params);
 	if (IS_ERR(pool))
@@ -486,6 +936,7 @@ static int nsim_create_page_pool(struct page_pool **p, struct napi_struct *napi)
 static int nsim_init_napi(struct netdevsim *ns)
 {
 	struct net_device *dev = ns->netdev;
+	struct netdev_queue_config qcfg;
 	struct nsim_rq *rq;
 	int err, i;
 
@@ -498,7 +949,9 @@ static int nsim_init_napi(struct netdevsim *ns)
 	for (i = 0; i < dev->num_rx_queues; i++) {
 		rq = ns->rq[i];
 
-		err = nsim_create_page_pool(&rq->page_pool, &rq->napi);
+		netdev_queue_config(dev, i, &qcfg);
+		err = nsim_create_page_pool(&rq->page_pool, dev, &rq->napi,
+					    &qcfg, i);
 		if (err)
 			goto err_pp_destroy;
 	}
@@ -536,6 +989,8 @@ static void nsim_rq_timer_init(struct nsim_rq *rq)
 static void nsim_enable_napi(struct netdevsim *ns)
 {
 	struct net_device *dev = ns->netdev;
+	unsigned int shared_queues = min_t(unsigned int, dev->num_tx_queues,
+					   dev->num_rx_queues);
 	int i;
 
 	for (i = 0; i < dev->num_rx_queues; i++) {
@@ -544,6 +999,10 @@ static void nsim_enable_napi(struct netdevsim *ns)
 		netif_queue_set_napi(dev, i, NETDEV_QUEUE_TYPE_RX, &rq->napi);
 		napi_enable_locked(&rq->napi);
 	}
+
+	for (i = 0; i < shared_queues; i++)
+		netif_queue_set_napi(dev, i, NETDEV_QUEUE_TYPE_TX,
+				     &ns->rq[i]->napi);
 }
 
 static int nsim_open(struct net_device *dev)
@@ -574,9 +1033,13 @@ static void nsim_del_napi(struct netdevsim *ns)
 	struct net_device *dev = ns->netdev;
 	int i;
 
+	for (i = 0; i < dev->num_tx_queues; i++)
+		netif_queue_set_napi(dev, i, NETDEV_QUEUE_TYPE_TX, NULL);
+
 	for (i = 0; i < dev->num_rx_queues; i++) {
 		struct nsim_rq *rq = ns->rq[i];
 
+		netif_queue_set_napi(dev, i, NETDEV_QUEUE_TYPE_RX, NULL);
 		napi_disable_locked(&rq->napi);
 		__netif_napi_del_locked(&rq->napi);
 	}
@@ -675,31 +1138,46 @@ static const struct net_device_ops nsim_vf_netdev_ops = {
 	.ndo_set_features	= nsim_set_features,
 };
 
-/* We don't have true per-queue stats, yet, so do some random fakery here.
- * Only report stuff for queue 0.
- */
 static void nsim_get_queue_stats_rx(struct net_device *dev, int idx,
 				    struct netdev_queue_stats_rx *stats)
 {
-	struct rtnl_link_stats64 rtstats = {};
+	struct netdevsim *ns = netdev_priv(dev);
+	struct nsim_rq *rq;
+	unsigned int start;
 
-	if (!idx)
-		dev_get_stats(dev, &rtstats);
+	memset(stats, 0, sizeof(*stats));
+	if (idx < 0 || idx >= dev->real_num_rx_queues)
+		return;
 
-	stats->packets = rtstats.rx_packets - !!rtstats.rx_packets;
-	stats->bytes = rtstats.rx_bytes;
+	rq = ns->rq[idx];
+	do {
+		start = u64_stats_fetch_begin(&rq->syncp);
+		stats->packets = u64_stats_read(&rq->rx_packets);
+		stats->bytes = u64_stats_read(&rq->rx_bytes);
+		stats->hw_drops = u64_stats_read(&rq->rx_drops);
+		stats->hw_drop_overruns = stats->hw_drops;
+	} while (u64_stats_fetch_retry(&rq->syncp, start));
 }
 
 static void nsim_get_queue_stats_tx(struct net_device *dev, int idx,
 				    struct netdev_queue_stats_tx *stats)
 {
-	struct rtnl_link_stats64 rtstats = {};
+	struct netdevsim *ns = netdev_priv(dev);
+	struct nsim_txq_stats *txq_stats;
+	unsigned int start;
 
-	if (!idx)
-		dev_get_stats(dev, &rtstats);
+	memset(stats, 0, sizeof(*stats));
+	if (idx < 0 || idx >= dev->real_num_tx_queues || !ns->txq_stats)
+		return;
 
-	stats->packets = rtstats.tx_packets - !!rtstats.tx_packets;
-	stats->bytes = rtstats.tx_bytes;
+	txq_stats = &ns->txq_stats[idx];
+	do {
+		start = u64_stats_fetch_begin(&txq_stats->syncp);
+		stats->packets = u64_stats_read(&txq_stats->tx_packets);
+		stats->bytes = u64_stats_read(&txq_stats->tx_bytes);
+		stats->hw_drops = u64_stats_read(&txq_stats->tx_drops);
+		stats->hw_drop_errors = stats->hw_drops;
+	} while (u64_stats_fetch_retry(&txq_stats->syncp, start));
 }
 
 static void nsim_get_base_stats(struct net_device *dev,
@@ -710,10 +1188,25 @@ static void nsim_get_base_stats(struct net_device *dev,
 
 	dev_get_stats(dev, &rtstats);
 
-	rx->packets = !!rtstats.rx_packets;
-	rx->bytes = 0;
+	memset(rx, 0, sizeof(*rx));
 	tx->packets = !!rtstats.tx_packets;
 	tx->bytes = 0;
+}
+
+static void nsim_rq_stats_init(struct nsim_rq *rq)
+{
+	u64_stats_init(&rq->syncp);
+	u64_stats_set(&rq->rx_packets, 0);
+	u64_stats_set(&rq->rx_bytes, 0);
+	u64_stats_set(&rq->rx_drops, 0);
+}
+
+static void nsim_txq_stats_init(struct nsim_txq_stats *stats)
+{
+	u64_stats_init(&stats->syncp);
+	u64_stats_set(&stats->tx_packets, 0);
+	u64_stats_set(&stats->tx_bytes, 0);
+	u64_stats_set(&stats->tx_drops, 0);
 }
 
 static const struct netdev_stat_ops nsim_stat_ops = {
@@ -730,8 +1223,10 @@ static struct nsim_rq *nsim_queue_alloc(void)
 	if (!rq)
 		return NULL;
 
+	nsim_rq_stats_init(rq);
 	skb_queue_head_init(&rq->skb_queue);
 	nsim_rq_timer_init(rq);
+	INIT_CSD(&rq->napi_csd, nsim_napi_schedule_csd, &rq->napi);
 	return rq;
 }
 
@@ -740,6 +1235,7 @@ static void nsim_queue_free(struct net_device *dev, struct nsim_rq *rq)
 	hrtimer_cancel(&rq->napi_timer);
 
 	if (rq->skb_queue.qlen) {
+		nsim_rq_stats_drop(rq, rq->skb_queue.qlen);
 		local_bh_disable();
 		dev_dstats_rx_dropped_add(dev, rq->skb_queue.qlen);
 		local_bh_enable();
@@ -775,14 +1271,17 @@ nsim_queue_mem_alloc(struct net_device *dev,
 	if (ns->rq_reset_mode == 1) {
 		if (!netif_running(ns->netdev))
 			return -ENETDOWN;
-		return nsim_create_page_pool(&qmem->pp, &ns->rq[idx]->napi);
+		return nsim_create_page_pool(&qmem->pp, dev, &ns->rq[idx]->napi,
+					     qcfg, idx);
 	}
 
 	qmem->rq = nsim_queue_alloc();
 	if (!qmem->rq)
 		return -ENOMEM;
 
-	err = nsim_create_page_pool(&qmem->rq->page_pool, &qmem->rq->napi);
+	err = nsim_create_page_pool(&qmem->rq->page_pool, dev,
+				    &qmem->rq->napi,
+				    qcfg, idx);
 	if (err)
 		goto err_free;
 
@@ -870,6 +1369,7 @@ static const struct netdev_queue_mgmt_ops nsim_queue_mgmt_ops = {
 	.ndo_queue_mem_free	= nsim_queue_mem_free,
 	.ndo_queue_start	= nsim_queue_start,
 	.ndo_queue_stop		= nsim_queue_stop,
+	.ndo_queue_get_dma_dev	= nsim_queue_get_dma_dev,
 };
 
 static ssize_t
@@ -1000,9 +1500,17 @@ static int nsim_queue_init(struct netdevsim *ns)
 	struct net_device *dev = ns->netdev;
 	int i;
 
+	ns->txq_stats = kzalloc_objs(*ns->txq_stats, dev->num_tx_queues,
+				     GFP_KERNEL_ACCOUNT);
+	if (!ns->txq_stats)
+		return -ENOMEM;
+
+	for (i = 0; i < dev->num_tx_queues; i++)
+		nsim_txq_stats_init(&ns->txq_stats[i]);
+
 	ns->rq = kzalloc_objs(*ns->rq, dev->num_rx_queues, GFP_KERNEL_ACCOUNT);
 	if (!ns->rq)
-		return -ENOMEM;
+		goto err_free_txq_stats;
 
 	for (i = 0; i < dev->num_rx_queues; i++) {
 		ns->rq[i] = nsim_queue_alloc();
@@ -1016,6 +1524,9 @@ err_free_prev:
 	while (i--)
 		kfree(ns->rq[i]);
 	kfree(ns->rq);
+err_free_txq_stats:
+	kfree(ns->txq_stats);
+	ns->txq_stats = NULL;
 	return -ENOMEM;
 }
 
@@ -1029,6 +1540,8 @@ static void nsim_queue_uninit(struct netdevsim *ns)
 
 	kfree(ns->rq);
 	ns->rq = NULL;
+	kfree(ns->txq_stats);
+	ns->txq_stats = NULL;
 }
 
 static int nsim_init_netdevsim(struct netdevsim *ns)
@@ -1135,12 +1648,18 @@ struct netdevsim *nsim_create(struct nsim_dev *nsim_dev,
 	if (perm_addr)
 		memcpy(dev->perm_addr, perm_addr, ETH_ALEN);
 
+	dev->dev.dma_mask = &dev->dev.coherent_dma_mask;
+	dev->dev.coherent_dma_mask = DMA_BIT_MASK(64);
+
 	dev_net_set(dev, nsim_dev_net(nsim_dev));
 	ns = netdev_priv(dev);
 	ns->netdev = dev;
 	ns->nsim_dev = nsim_dev;
 	ns->nsim_dev_port = nsim_dev_port;
 	ns->nsim_bus_dev = nsim_dev->nsim_bus_dev;
+	ns->fastpath_rx_ring_size = NSIM_RX_RING_SIZE_DEFAULT;
+	ns->fastpath_napi_delay_us = NSIM_NAPI_DELAY_US_DEFAULT;
+	ns->fastpath_napi_cpu_stride = 1;
 	SET_NETDEV_DEV(dev, &ns->nsim_bus_dev->dev);
 	SET_NETDEV_DEVLINK_PORT(dev, &nsim_dev_port->devlink_port);
 	nsim_ethtool_init(ns);
@@ -1156,6 +1675,73 @@ struct netdevsim *nsim_create(struct nsim_dev *nsim_dev,
 	ns->qr_dfs = debugfs_create_file("queue_reset", 0200,
 					 nsim_dev_port->ddir, ns,
 					 &nsim_qreset_fops);
+	ns->fastpath_dfs = debugfs_create_dir("fastpath",
+					      nsim_dev_port->ddir);
+	debugfs_create_u32("rx_ring_size", 0600, ns->fastpath_dfs,
+			   &ns->fastpath_rx_ring_size);
+	debugfs_create_u32("napi_delay_us", 0600, ns->fastpath_dfs,
+			   &ns->fastpath_napi_delay_us);
+	debugfs_create_bool("rx_5tuple_hash", 0600, ns->fastpath_dfs,
+			    &ns->fastpath_rx_5tuple_hash);
+	debugfs_create_bool("rx_force_queue", 0600, ns->fastpath_dfs,
+			    &ns->fastpath_rx_force_queue);
+	debugfs_create_bool("rx_dport_hash", 0600, ns->fastpath_dfs,
+			    &ns->fastpath_rx_dport_hash);
+	debugfs_create_u32("rx_queue", 0600, ns->fastpath_dfs,
+			   &ns->fastpath_rx_queue);
+	debugfs_create_u32("rx_dport_base", 0600, ns->fastpath_dfs,
+			   &ns->fastpath_rx_dport_base);
+	debugfs_create_bool("napi_cpu_affinity", 0600, ns->fastpath_dfs,
+			    &ns->fastpath_napi_cpu_affinity);
+	debugfs_create_u32("napi_cpu_base", 0600, ns->fastpath_dfs,
+			   &ns->fastpath_napi_cpu_base);
+	debugfs_create_u32("napi_cpu_stride", 0600, ns->fastpath_dfs,
+			   &ns->fastpath_napi_cpu_stride);
+	debugfs_create_u64("napi_remote_schedules", 0400, ns->fastpath_dfs,
+			   &ns->fastpath_napi_remote_schedules);
+	debugfs_create_u64("napi_local_schedules", 0400, ns->fastpath_dfs,
+			   &ns->fastpath_napi_local_schedules);
+	debugfs_create_u64("napi_schedule_misses", 0400, ns->fastpath_dfs,
+			   &ns->fastpath_napi_schedule_misses);
+	debugfs_create_bool("tx_5tuple_hash", 0600, ns->fastpath_dfs,
+			    &ns->fastpath_tx_5tuple_hash);
+	debugfs_create_bool("tx_zcopy_hw_complete", 0600, ns->fastpath_dfs,
+			    &ns->fastpath_tx_zcopy_hw_complete);
+	debugfs_create_u64("tx_zcopy_hw_packets", 0400, ns->fastpath_dfs,
+			   &ns->fastpath_tx_zcopy_hw_packets);
+	debugfs_create_u64("tx_zcopy_hw_bytes", 0400, ns->fastpath_dfs,
+			   &ns->fastpath_tx_zcopy_hw_bytes);
+	debugfs_create_u64("tx_zcopy_full_copy_packets", 0400,
+			   ns->fastpath_dfs,
+			   &ns->fastpath_tx_zcopy_full_copy_packets);
+	debugfs_create_u64("tx_zcopy_full_copy_bytes", 0400,
+			   ns->fastpath_dfs,
+			   &ns->fastpath_tx_zcopy_full_copy_bytes);
+	ns->zcrx_dfs = debugfs_create_dir("zcrx", nsim_dev_port->ddir);
+	debugfs_create_bool("rx_netmem", 0600, ns->zcrx_dfs,
+			    &ns->zcrx_rx_netmem);
+	debugfs_create_bool("rx_payload_nocopy", 0600, ns->zcrx_dfs,
+			    &ns->zcrx_rx_payload_nocopy);
+	debugfs_create_u64("rx_netmem_packets", 0400, ns->zcrx_dfs,
+			   &ns->zcrx_rx_netmem_packets);
+	debugfs_create_u64("rx_netmem_bytes", 0400, ns->zcrx_dfs,
+			   &ns->zcrx_rx_netmem_bytes);
+	debugfs_create_u64("rx_vdma_packets", 0400, ns->zcrx_dfs,
+			   &ns->zcrx_rx_vdma_packets);
+	debugfs_create_u64("rx_vdma_bytes", 0400, ns->zcrx_dfs,
+			   &ns->zcrx_rx_vdma_bytes);
+	debugfs_create_u64("rx_vdma_nocopy_packets", 0400, ns->zcrx_dfs,
+			   &ns->zcrx_rx_vdma_nocopy_packets);
+	debugfs_create_u64("rx_vdma_nocopy_bytes", 0400, ns->zcrx_dfs,
+			   &ns->zcrx_rx_vdma_nocopy_bytes);
+	debugfs_create_u64("rx_vdma_drops", 0400, ns->zcrx_dfs,
+			   &ns->zcrx_rx_vdma_drops);
+	debugfs_create_u64("rx_vdma_alloc_fails", 0400, ns->zcrx_dfs,
+			   &ns->zcrx_rx_vdma_alloc_fails);
+	debugfs_create_u64("rx_vdma_no_iov", 0400, ns->zcrx_dfs,
+			   &ns->zcrx_rx_vdma_no_iov);
+	debugfs_create_u64("rx_vdma_copy_fails", 0400, ns->zcrx_dfs,
+			   &ns->zcrx_rx_vdma_copy_fails);
 	return ns;
 
 err_free_netdev:
@@ -1170,6 +1756,8 @@ void nsim_destroy(struct netdevsim *ns)
 
 	debugfs_remove(ns->qr_dfs);
 	debugfs_remove(ns->pp_dfs);
+	debugfs_remove_recursive(ns->fastpath_dfs);
+	debugfs_remove_recursive(ns->zcrx_dfs);
 
 	if (ns->nb.notifier_call)
 		unregister_netdevice_notifier_dev_net(ns->netdev, &ns->nb,

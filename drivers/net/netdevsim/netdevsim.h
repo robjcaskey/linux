@@ -97,6 +97,18 @@ struct nsim_rq {
 	struct sk_buff_head skb_queue;
 	struct page_pool *page_pool;
 	struct hrtimer napi_timer;
+	call_single_data_t napi_csd;
+	struct u64_stats_sync syncp;
+	u64_stats_t rx_packets;
+	u64_stats_t rx_bytes;
+	u64_stats_t rx_drops;
+};
+
+struct nsim_txq_stats {
+	struct u64_stats_sync syncp;
+	u64_stats_t tx_packets;
+	u64_stats_t tx_bytes;
+	u64_stats_t tx_drops;
 };
 
 struct netdevsim {
@@ -105,6 +117,7 @@ struct netdevsim {
 	struct nsim_dev_port *nsim_dev_port;
 	struct mock_phc *phc;
 	struct nsim_rq **rq;
+	struct nsim_txq_stats *txq_stats;
 
 	int rq_reset_mode;
 
@@ -146,6 +159,39 @@ struct netdevsim {
 	struct page *page;
 	struct dentry *pp_dfs;
 	struct dentry *qr_dfs;
+	struct dentry *fastpath_dfs;
+	struct dentry *zcrx_dfs;
+	u32 fastpath_rx_ring_size;
+	u32 fastpath_napi_delay_us;
+	bool fastpath_rx_5tuple_hash;
+	bool fastpath_rx_force_queue;
+	bool fastpath_rx_dport_hash;
+	u32 fastpath_rx_queue;
+	u32 fastpath_rx_dport_base;
+	bool fastpath_napi_cpu_affinity;
+	u32 fastpath_napi_cpu_base;
+	u32 fastpath_napi_cpu_stride;
+	u64 fastpath_napi_remote_schedules;
+	u64 fastpath_napi_local_schedules;
+	u64 fastpath_napi_schedule_misses;
+	bool fastpath_tx_5tuple_hash;
+	bool fastpath_tx_zcopy_hw_complete;
+	u64 fastpath_tx_zcopy_hw_packets;
+	u64 fastpath_tx_zcopy_hw_bytes;
+	u64 fastpath_tx_zcopy_full_copy_packets;
+	u64 fastpath_tx_zcopy_full_copy_bytes;
+	bool zcrx_rx_netmem;
+	bool zcrx_rx_payload_nocopy;
+	u64 zcrx_rx_netmem_packets;
+	u64 zcrx_rx_netmem_bytes;
+	u64 zcrx_rx_vdma_packets;
+	u64 zcrx_rx_vdma_bytes;
+	u64 zcrx_rx_vdma_nocopy_packets;
+	u64 zcrx_rx_vdma_nocopy_bytes;
+	u64 zcrx_rx_vdma_drops;
+	u64 zcrx_rx_vdma_alloc_fails;
+	u64 zcrx_rx_vdma_no_iov;
+	u64 zcrx_rx_vdma_copy_fails;
 
 	struct nsim_ethtool ethtool;
 	struct netdevsim __rcu *peer;
