@@ -161,6 +161,7 @@ struct netdevsim {
 	struct dentry *qr_dfs;
 	struct dentry *fastpath_dfs;
 	struct dentry *zcrx_dfs;
+	struct dentry *rdma_dfs;
 	u32 fastpath_rx_ring_size;
 	u32 fastpath_napi_delay_us;
 	bool fastpath_rx_5tuple_hash;
@@ -192,6 +193,27 @@ struct netdevsim {
 	u64 zcrx_rx_vdma_alloc_fails;
 	u64 zcrx_rx_vdma_no_iov;
 	u64 zcrx_rx_vdma_copy_fails;
+	bool rdma_enabled;
+	bool rdma_drop_writes;
+	bool rdma_zcrx_placement;
+	bool rdma_complete_tx_zcopy;
+	u32 rdma_max_payload;
+	u32 rdma_rkey;
+	u64 rdma_rx_packets;
+	u64 rdma_rx_bad_packets;
+	u64 rdma_rx_drops;
+	u64 rdma_rx_rkey_drops;
+	u64 rdma_rx_send_packets;
+	u64 rdma_rx_send_bytes;
+	u64 rdma_rx_write_packets;
+	u64 rdma_rx_write_bytes;
+	u64 rdma_rx_read_packets;
+	u64 rdma_rx_read_bytes;
+	u64 rdma_rx_passthrough_packets;
+	u64 rdma_zcrx_place_packets;
+	u64 rdma_zcrx_place_bytes;
+	u64 rdma_zcrx_place_failures;
+	u64 rdma_tx_zcopy_completions;
 
 	struct nsim_ethtool ethtool;
 	struct netdevsim __rcu *peer;

@@ -48,6 +48,26 @@ MODULE_IMPORT_NS("NETDEV_INTERNAL");
 #define NSIM_RX_RING_SIZE_MAX		65536
 #define NSIM_NAPI_DELAY_US_DEFAULT	5
 #define NSIM_NAPI_DELAY_US_MAX		100000
+#define NSIM_RDMA_SIM_MAGIC		0x4e535244U /* "NSRD" */
+#define NSIM_RDMA_SIM_MAX_PAYLOAD_DEFAULT	(64U * 1024U)
+
+enum nsim_rdma_sim_op {
+	NSIM_RDMA_SIM_OP_SEND	= 1,
+	NSIM_RDMA_SIM_OP_WRITE	= 2,
+	NSIM_RDMA_SIM_OP_READ	= 3,
+};
+
+struct nsim_rdma_sim_hdr {
+	__be32 magic;
+	u8 op;
+	u8 flags;
+	__be16 reserved;
+	__be32 length;
+	__be32 rkey;
+	__be64 remote_addr;
+	__be32 immediate;
+	__be32 reserved2;
+};
 
 static u32 nsim_rx_ring_size(const struct netdevsim *ns)
 {
@@ -252,37 +272,47 @@ static int nsim_zcrx_vdma_payload(struct netdevsim *rx_ns, struct nsim_rq *rq,
 	return 0;
 }
 
+static bool nsim_tcp_payload(struct sk_buff *skb, unsigned int *thoff,
+			     unsigned int *hdr_len,
+			     unsigned int *payload_len)
+{
+	struct tcphdr *th;
+
+	if (skb->protocol != htons(ETH_P_IP))
+		return false;
+	if (!pskb_may_pull(skb, sizeof(struct iphdr)))
+		return false;
+	if (ip_hdr(skb)->version != 4 || ip_hdr(skb)->protocol != IPPROTO_TCP)
+		return false;
+
+	skb_probe_transport_header(skb);
+	*thoff = skb_transport_offset(skb);
+	if (!pskb_may_pull(skb, *thoff + sizeof(struct tcphdr)))
+		return false;
+
+	th = (struct tcphdr *)(skb->data + *thoff);
+	*hdr_len = *thoff + th->doff * 4;
+	if (th->doff < 5 || *hdr_len > skb->len)
+		return false;
+	if (!pskb_may_pull(skb, *hdr_len))
+		return false;
+
+	*payload_len = skb->len - *hdr_len;
+	return true;
+}
+
 static struct sk_buff *
 nsim_zcrx_replace_payload(struct netdevsim *tx_ns, struct netdevsim *rx_ns,
 			  struct nsim_rq *rq, struct sk_buff *skb)
 {
 	unsigned int thoff, hdr_len, payload_len;
 	struct sk_buff *nskb;
-	struct tcphdr *th;
 	int ret;
 
 	if (!READ_ONCE(rx_ns->zcrx_rx_netmem) || !rq->page_pool)
 		return skb;
-	if (skb->protocol != htons(ETH_P_IP))
+	if (!nsim_tcp_payload(skb, &thoff, &hdr_len, &payload_len))
 		return skb;
-	if (!pskb_may_pull(skb, sizeof(struct iphdr)))
-		return skb;
-	if (ip_hdr(skb)->version != 4 || ip_hdr(skb)->protocol != IPPROTO_TCP)
-		return skb;
-
-	skb_probe_transport_header(skb);
-	thoff = skb_transport_offset(skb);
-	if (!pskb_may_pull(skb, thoff + sizeof(struct tcphdr)))
-		return skb;
-
-	th = (struct tcphdr *)(skb->data + thoff);
-	hdr_len = thoff + th->doff * 4;
-	if (th->doff < 5 || hdr_len > skb->len)
-		return skb;
-	if (!pskb_may_pull(skb, hdr_len))
-		return skb;
-
-	payload_len = skb->len - hdr_len;
 	if (!payload_len)
 		return skb;
 
@@ -512,6 +542,139 @@ static struct sk_buff *nsim_tx_zcopy_complete_full_copy(struct netdevsim *tx_ns,
 	return rx_skb;
 }
 
+static bool nsim_rdma_sim_hdr(struct sk_buff *skb, unsigned int *data_off,
+			      unsigned int *data_len,
+			      struct nsim_rdma_sim_hdr *hdr)
+{
+	unsigned int thoff, hdr_len, payload_len;
+
+	if (!nsim_tcp_payload(skb, &thoff, &hdr_len, &payload_len))
+		return false;
+	if (payload_len < sizeof(*hdr))
+		return false;
+	if (skb_copy_bits(skb, hdr_len, hdr, sizeof(*hdr)))
+		return false;
+	if (be32_to_cpu(hdr->magic) != NSIM_RDMA_SIM_MAGIC)
+		return false;
+
+	*data_off = hdr_len + sizeof(*hdr);
+	*data_len = payload_len - sizeof(*hdr);
+	return true;
+}
+
+static int nsim_rdma_sim_zcrx_place(struct netdevsim *rx_ns, struct nsim_rq *rq,
+				    const struct sk_buff *skb,
+				    unsigned int data_off,
+				    unsigned int data_len)
+{
+	struct sk_buff *nskb;
+	int ret;
+
+	if (!READ_ONCE(rx_ns->rdma_zcrx_placement) || !data_len)
+		return 0;
+	if (!rq->page_pool)
+		return -ENODEV;
+
+	nskb = alloc_skb(NET_SKB_PAD + NET_IP_ALIGN, GFP_ATOMIC);
+	if (!nskb)
+		return -ENOMEM;
+
+	skb_reserve(nskb, NET_SKB_PAD + NET_IP_ALIGN);
+	ret = nsim_zcrx_vdma_payload(rx_ns, rq, nskb, skb, data_off,
+				     data_len);
+	if (ret) {
+		kfree_skb(nskb);
+		rx_ns->rdma_zcrx_place_failures++;
+		return ret;
+	}
+
+	rx_ns->rdma_zcrx_place_packets++;
+	rx_ns->rdma_zcrx_place_bytes += data_len;
+	consume_skb(nskb);
+	return 0;
+}
+
+static int nsim_rdma_sim_handle(struct netdevsim *tx_ns,
+				struct netdevsim *rx_ns,
+				struct nsim_rq *rq,
+				struct sk_buff *skb,
+				bool *consumed)
+{
+	struct nsim_rdma_sim_hdr hdr;
+	unsigned int data_off, data_len;
+	u32 hdr_len, max_payload, rkey;
+	bool complete_zcopy;
+	int ret;
+
+	*consumed = false;
+	if (!READ_ONCE(rx_ns->rdma_enabled))
+		return NET_RX_SUCCESS;
+	if (!nsim_rdma_sim_hdr(skb, &data_off, &data_len, &hdr))
+		return NET_RX_SUCCESS;
+
+	rx_ns->rdma_rx_packets++;
+
+	hdr_len = be32_to_cpu(hdr.length);
+	if (hdr_len)
+		data_len = min_t(unsigned int, data_len, hdr_len);
+
+	max_payload = READ_ONCE(rx_ns->rdma_max_payload);
+	if (max_payload && data_len > max_payload)
+		goto drop_bad;
+
+	rkey = READ_ONCE(rx_ns->rdma_rkey);
+	if (rkey && be32_to_cpu(hdr.rkey) != rkey) {
+		rx_ns->rdma_rx_rkey_drops++;
+		goto drop_bad;
+	}
+
+	switch (hdr.op) {
+	case NSIM_RDMA_SIM_OP_SEND:
+		rx_ns->rdma_rx_send_packets++;
+		rx_ns->rdma_rx_send_bytes += data_len;
+		return NET_RX_SUCCESS;
+	case NSIM_RDMA_SIM_OP_READ:
+		rx_ns->rdma_rx_read_packets++;
+		rx_ns->rdma_rx_read_bytes += data_len;
+		return NET_RX_SUCCESS;
+	case NSIM_RDMA_SIM_OP_WRITE:
+		rx_ns->rdma_rx_write_packets++;
+		rx_ns->rdma_rx_write_bytes += data_len;
+
+		ret = nsim_rdma_sim_zcrx_place(rx_ns, rq, skb, data_off,
+					       data_len);
+		if (ret)
+			goto drop_bad;
+
+		if (READ_ONCE(rx_ns->rdma_drop_writes)) {
+			complete_zcopy = READ_ONCE(tx_ns->rdma_complete_tx_zcopy);
+			if (skb_zcopy(skb)) {
+				nsim_tx_zcopy_complete(tx_ns, skb, data_len,
+						       complete_zcopy);
+				if (complete_zcopy)
+					tx_ns->rdma_tx_zcopy_completions++;
+			}
+			consume_skb(skb);
+			*consumed = true;
+		} else {
+			rx_ns->rdma_rx_passthrough_packets++;
+		}
+
+		return NET_RX_SUCCESS;
+	default:
+		break;
+	}
+
+drop_bad:
+	rx_ns->rdma_rx_bad_packets++;
+	rx_ns->rdma_rx_drops++;
+	if (skb_zcopy(skb))
+		nsim_tx_zcopy_complete(tx_ns, skb, data_len, false);
+	kfree_skb(skb);
+	*consumed = true;
+	return NET_RX_DROP;
+}
+
 static int nsim_forward_skb(struct net_device *tx_dev,
 			    struct net_device *rx_dev,
 			    struct sk_buff *skb,
@@ -520,6 +683,7 @@ static int nsim_forward_skb(struct net_device *tx_dev,
 {
 	struct netdevsim *tx_ns = netdev_priv(tx_dev);
 	struct netdevsim *rx_ns = netdev_priv(rx_dev);
+	bool consumed;
 	int ret;
 
 	/* Direct netdevsim forwarding feeds TX skbs into the local RX stack.
@@ -534,6 +698,10 @@ static int nsim_forward_skb(struct net_device *tx_dev,
 	}
 
 	nsim_psp_handle_ext(skb, psp_ext);
+	ret = nsim_rdma_sim_handle(tx_ns, rx_ns, rq, skb, &consumed);
+	if (consumed)
+		return ret;
+
 	skb = nsim_zcrx_replace_payload(tx_ns, rx_ns, rq, skb);
 	skb = nsim_tx_zcopy_complete_full_copy(tx_ns, skb);
 
@@ -1660,6 +1828,9 @@ struct netdevsim *nsim_create(struct nsim_dev *nsim_dev,
 	ns->fastpath_rx_ring_size = NSIM_RX_RING_SIZE_DEFAULT;
 	ns->fastpath_napi_delay_us = NSIM_NAPI_DELAY_US_DEFAULT;
 	ns->fastpath_napi_cpu_stride = 1;
+	ns->rdma_drop_writes = true;
+	ns->rdma_complete_tx_zcopy = true;
+	ns->rdma_max_payload = NSIM_RDMA_SIM_MAX_PAYLOAD_DEFAULT;
 	SET_NETDEV_DEV(dev, &ns->nsim_bus_dev->dev);
 	SET_NETDEV_DEVLINK_PORT(dev, &nsim_dev_port->devlink_port);
 	nsim_ethtool_init(ns);
@@ -1742,6 +1913,49 @@ struct netdevsim *nsim_create(struct nsim_dev *nsim_dev,
 			   &ns->zcrx_rx_vdma_no_iov);
 	debugfs_create_u64("rx_vdma_copy_fails", 0400, ns->zcrx_dfs,
 			   &ns->zcrx_rx_vdma_copy_fails);
+	ns->rdma_dfs = debugfs_create_dir("rdma", nsim_dev_port->ddir);
+	debugfs_create_bool("enabled", 0600, ns->rdma_dfs,
+			    &ns->rdma_enabled);
+	debugfs_create_bool("drop_writes", 0600, ns->rdma_dfs,
+			    &ns->rdma_drop_writes);
+	debugfs_create_bool("zcrx_placement", 0600, ns->rdma_dfs,
+			    &ns->rdma_zcrx_placement);
+	debugfs_create_bool("complete_tx_zcopy", 0600, ns->rdma_dfs,
+			    &ns->rdma_complete_tx_zcopy);
+	debugfs_create_u32("max_payload", 0600, ns->rdma_dfs,
+			   &ns->rdma_max_payload);
+	debugfs_create_u32("rkey", 0600, ns->rdma_dfs,
+			   &ns->rdma_rkey);
+	debugfs_create_u64("rx_packets", 0400, ns->rdma_dfs,
+			   &ns->rdma_rx_packets);
+	debugfs_create_u64("rx_bad_packets", 0400, ns->rdma_dfs,
+			   &ns->rdma_rx_bad_packets);
+	debugfs_create_u64("rx_drops", 0400, ns->rdma_dfs,
+			   &ns->rdma_rx_drops);
+	debugfs_create_u64("rx_rkey_drops", 0400, ns->rdma_dfs,
+			   &ns->rdma_rx_rkey_drops);
+	debugfs_create_u64("rx_send_packets", 0400, ns->rdma_dfs,
+			   &ns->rdma_rx_send_packets);
+	debugfs_create_u64("rx_send_bytes", 0400, ns->rdma_dfs,
+			   &ns->rdma_rx_send_bytes);
+	debugfs_create_u64("rx_write_packets", 0400, ns->rdma_dfs,
+			   &ns->rdma_rx_write_packets);
+	debugfs_create_u64("rx_write_bytes", 0400, ns->rdma_dfs,
+			   &ns->rdma_rx_write_bytes);
+	debugfs_create_u64("rx_read_packets", 0400, ns->rdma_dfs,
+			   &ns->rdma_rx_read_packets);
+	debugfs_create_u64("rx_read_bytes", 0400, ns->rdma_dfs,
+			   &ns->rdma_rx_read_bytes);
+	debugfs_create_u64("rx_passthrough_packets", 0400, ns->rdma_dfs,
+			   &ns->rdma_rx_passthrough_packets);
+	debugfs_create_u64("zcrx_place_packets", 0400, ns->rdma_dfs,
+			   &ns->rdma_zcrx_place_packets);
+	debugfs_create_u64("zcrx_place_bytes", 0400, ns->rdma_dfs,
+			   &ns->rdma_zcrx_place_bytes);
+	debugfs_create_u64("zcrx_place_failures", 0400, ns->rdma_dfs,
+			   &ns->rdma_zcrx_place_failures);
+	debugfs_create_u64("tx_zcopy_completions", 0400, ns->rdma_dfs,
+			   &ns->rdma_tx_zcopy_completions);
 	return ns;
 
 err_free_netdev:
@@ -1758,6 +1972,7 @@ void nsim_destroy(struct netdevsim *ns)
 	debugfs_remove(ns->pp_dfs);
 	debugfs_remove_recursive(ns->fastpath_dfs);
 	debugfs_remove_recursive(ns->zcrx_dfs);
+	debugfs_remove_recursive(ns->rdma_dfs);
 
 	if (ns->nb.notifier_call)
 		unregister_netdevice_notifier_dev_net(ns->netdev, &ns->nb,

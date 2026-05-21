@@ -83,6 +83,58 @@ For ex.:
     $ ls /sys/kernel/debug/netdevsim/netdevsim0/ports/1
     dev  ethtool  rate_parent  tx_max  tx_share
 
+RDMA Simulation
+===============
+
+``netdevsim`` exposes a small RDMA simulator in each port's debugfs directory:
+
+.. code:: shell
+
+    /sys/kernel/debug/netdevsim/netdevsim0/ports/0/rdma/
+
+This is not an RDMA core provider and does not register an ``ib_device``.
+Instead, it recognizes test packets carried in TCP payloads and updates
+debugfs counters. The simulated packet header is:
+
+.. code:: c
+
+    struct nsim_rdma_sim_hdr {
+            __be32 magic;       /* 0x4e535244, "NSRD" */
+            u8 op;              /* 1 = send, 2 = write, 3 = read */
+            u8 flags;
+            __be16 reserved;
+            __be32 length;      /* payload bytes after this header, or 0 */
+            __be32 rkey;
+            __be64 remote_addr;
+            __be32 immediate;
+            __be32 reserved2;
+    };
+
+The following writable files control the simulator:
+
+.. list-table::
+   :widths: 30 70
+
+   * - ``enabled``
+     - Enable parsing of simulated RDMA packets on this receive port.
+   * - ``drop_writes``
+     - Consume valid write packets instead of passing them to the RX stack.
+   * - ``zcrx_placement``
+     - Copy write payloads into the port's ZCRX-backed page pool when one is
+       configured.
+   * - ``complete_tx_zcopy``
+     - Complete managed TX zerocopy successfully when a simulated write is
+       consumed.
+   * - ``max_payload``
+     - Drop simulated packets whose effective payload exceeds this byte limit.
+       ``0`` disables the limit.
+   * - ``rkey``
+     - Required remote key. ``0`` accepts all keys.
+
+Read-only counters in the same directory report received packets, operation
+counts and bytes, bad packets, drops, ZCRX placement attempts and TX zerocopy
+completions.
+
 Driver-specific Traps
 =====================
 
