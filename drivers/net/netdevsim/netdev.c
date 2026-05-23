@@ -46,6 +46,7 @@ MODULE_IMPORT_NS("NETDEV_INTERNAL");
 #define NSIM_RX_RING_SIZE_DEFAULT	256
 #define NSIM_RX_RING_SIZE_MIN		64
 #define NSIM_RX_RING_SIZE_MAX		65536
+#define NSIM_RX_PAGE_SIZE_MAX		(64U * 1024U)
 #define NSIM_NAPI_DELAY_US_DEFAULT	5
 #define NSIM_NAPI_DELAY_US_MAX		100000
 #define NSIM_RDMA_SIM_MAGIC		0x4e535244U /* "NSRD" */
@@ -166,10 +167,15 @@ static u16 nsim_select_tx_queue(struct netdevsim *ns, struct sk_buff *skb)
 	return txq;
 }
 
-static struct page *nsim_zcrx_iov_page(const struct net_iov *niov)
+static unsigned int
+nsim_qcfg_rx_page_size(const struct netdev_queue_config *qcfg)
+{
+	return qcfg->rx_page_size ?: PAGE_SIZE;
+}
+
+static struct io_zcrx_area *nsim_zcrx_iov_area(const struct net_iov *niov)
 {
 	struct io_zcrx_area *area;
-	unsigned int pages_per_niov;
 
 	if (niov->type != NET_IOV_IOURING)
 		return NULL;
@@ -178,25 +184,55 @@ static struct page *nsim_zcrx_iov_page(const struct net_iov *niov)
 	if (area->mem.is_dmabuf || area->ifq->niov_shift < PAGE_SHIFT)
 		return NULL;
 
-	pages_per_niov = 1U << (area->ifq->niov_shift - PAGE_SHIFT);
-	return area->mem.pages[net_iov_idx(niov) * pages_per_niov];
+	if (!area->mem.pages)
+		return NULL;
+
+	return area;
 }
 
 static int nsim_zcrx_vdma_copy(netmem_ref netmem, const struct sk_buff *skb,
 			       unsigned int offset, unsigned int len)
 {
 	struct net_iov *niov = netmem_to_net_iov(netmem);
-	struct page *page = nsim_zcrx_iov_page(niov);
-	void *dst;
-	int ret;
+	struct io_zcrx_area *area = nsim_zcrx_iov_area(niov);
+	unsigned int copied = 0;
+	unsigned int niov_shift;
+	unsigned long pages_per_niov;
+	unsigned long base_page;
 
-	if (!page)
+	if (!area)
 		return -EOPNOTSUPP;
 
-	dst = kmap_local_page(page);
-	ret = skb_copy_bits(skb, offset, dst, len);
-	kunmap_local(dst);
-	return ret;
+	niov_shift = area->ifq->niov_shift;
+	if (len > (1UL << niov_shift))
+		return -EMSGSIZE;
+
+	pages_per_niov = 1UL << (niov_shift - PAGE_SHIFT);
+	base_page = (unsigned long)net_iov_idx(niov) * pages_per_niov;
+
+	while (copied < len) {
+		unsigned int page_idx = copied >> PAGE_SHIFT;
+		unsigned int page_off = copied & (PAGE_SIZE - 1);
+		unsigned int copy_len = min_t(unsigned int, len - copied,
+					      PAGE_SIZE - page_off);
+		struct page *page = area->mem.pages[base_page + page_idx];
+		void *dst;
+		int ret;
+
+		if (!page)
+			return -EFAULT;
+
+		dst = kmap_local_page(page);
+		ret = skb_copy_bits(skb, offset + copied,
+				    (u8 *)dst + page_off, copy_len);
+		kunmap_local(dst);
+		if (ret)
+			return ret;
+
+		copied += copy_len;
+	}
+
+	return 0;
 }
 
 static void nsim_tx_zcopy_complete(struct netdevsim *tx_ns, struct sk_buff *skb,
@@ -221,12 +257,16 @@ static int nsim_zcrx_vdma_payload(struct netdevsim *rx_ns, struct nsim_rq *rq,
 				  unsigned int payload_len)
 {
 	bool nocopy = READ_ONCE(rx_ns->zcrx_rx_payload_nocopy);
+	unsigned int rx_page_size = READ_ONCE(rq->rx_page_size);
 	unsigned int copied = 0;
 	int frag = 0;
 
+	if (rx_page_size < PAGE_SIZE)
+		rx_page_size = PAGE_SIZE;
+
 	while (copied < payload_len) {
 		unsigned int frag_len = min_t(unsigned int, payload_len - copied,
-					      PAGE_SIZE);
+					      rx_page_size);
 		netmem_ref netmem;
 
 		if (frag >= MAX_SKB_FRAGS)
@@ -258,7 +298,7 @@ static int nsim_zcrx_vdma_payload(struct netdevsim *rx_ns, struct nsim_rq *rq,
 		}
 
 		skb_add_rx_frag_netmem(nskb, frag, netmem, 0, frag_len,
-				       PAGE_SIZE);
+				       rx_page_size);
 		copied += frag_len;
 		frag++;
 	}
@@ -1074,7 +1114,7 @@ static int nsim_create_page_pool(struct page_pool **p, struct net_device *dev,
 				 struct netdev_queue_config *qcfg,
 				 int queue_idx)
 {
-	unsigned int rx_page_size = qcfg->rx_page_size ?: PAGE_SIZE;
+	unsigned int rx_page_size = nsim_qcfg_rx_page_size(qcfg);
 	struct netdevsim *ns = netdev_priv(dev);
 	struct page_pool_params params = {
 		.order = get_order(rx_page_size),
@@ -1101,6 +1141,31 @@ static int nsim_create_page_pool(struct page_pool **p, struct net_device *dev,
 	return 0;
 }
 
+static int nsim_validate_qcfg(struct net_device *dev,
+			      struct netdev_queue_config *qcfg,
+			      struct netlink_ext_ack *extack)
+{
+	unsigned int rx_page_size = qcfg->rx_page_size;
+
+	if (!rx_page_size)
+		return 0;
+
+	if (rx_page_size < PAGE_SIZE) {
+		NL_SET_ERR_MSG(extack, "rx_page_size is smaller than PAGE_SIZE");
+		return -EINVAL;
+	}
+	if (!is_power_of_2(rx_page_size)) {
+		NL_SET_ERR_MSG(extack, "rx_page_size is not a power of two");
+		return -EINVAL;
+	}
+	if (rx_page_size > NSIM_RX_PAGE_SIZE_MAX) {
+		NL_SET_ERR_MSG(extack, "rx_page_size exceeds netdevsim maximum");
+		return -ERANGE;
+	}
+
+	return 0;
+}
+
 static int nsim_init_napi(struct netdevsim *ns)
 {
 	struct net_device *dev = ns->netdev;
@@ -1122,6 +1187,7 @@ static int nsim_init_napi(struct netdevsim *ns)
 					    &qcfg, i);
 		if (err)
 			goto err_pp_destroy;
+		rq->rx_page_size = nsim_qcfg_rx_page_size(&qcfg);
 	}
 
 	return 0;
@@ -1393,6 +1459,7 @@ static struct nsim_rq *nsim_queue_alloc(void)
 
 	nsim_rq_stats_init(rq);
 	skb_queue_head_init(&rq->skb_queue);
+	rq->rx_page_size = PAGE_SIZE;
 	nsim_rq_timer_init(rq);
 	INIT_CSD(&rq->napi_csd, nsim_napi_schedule_csd, &rq->napi);
 	return rq;
@@ -1422,6 +1489,7 @@ static void nsim_queue_free(struct net_device *dev, struct nsim_rq *rq)
 struct nsim_queue_mem {
 	struct nsim_rq *rq;
 	struct page_pool *pp;
+	unsigned int rx_page_size;
 };
 
 static int
@@ -1439,8 +1507,12 @@ nsim_queue_mem_alloc(struct net_device *dev,
 	if (ns->rq_reset_mode == 1) {
 		if (!netif_running(ns->netdev))
 			return -ENETDOWN;
-		return nsim_create_page_pool(&qmem->pp, dev, &ns->rq[idx]->napi,
-					     qcfg, idx);
+		err = nsim_create_page_pool(&qmem->pp, dev, &ns->rq[idx]->napi,
+					    qcfg, idx);
+		if (err)
+			return err;
+		qmem->rx_page_size = nsim_qcfg_rx_page_size(qcfg);
+		return 0;
 	}
 
 	qmem->rq = nsim_queue_alloc();
@@ -1452,6 +1524,7 @@ nsim_queue_mem_alloc(struct net_device *dev,
 				    qcfg, idx);
 	if (err)
 		goto err_free;
+	qmem->rq->rx_page_size = nsim_qcfg_rx_page_size(qcfg);
 
 	if (!ns->rq_reset_mode)
 		netif_napi_add_config_locked(dev, &qmem->rq->napi, nsim_poll,
@@ -1489,6 +1562,7 @@ nsim_queue_start(struct net_device *dev, struct netdev_queue_config *qcfg,
 
 	if (ns->rq_reset_mode == 1) {
 		ns->rq[idx]->page_pool = qmem->pp;
+		ns->rq[idx]->rx_page_size = qmem->rx_page_size;
 		napi_enable_locked(&ns->rq[idx]->napi);
 		return 0;
 	}
@@ -1523,6 +1597,7 @@ static int nsim_queue_stop(struct net_device *dev, void *per_queue_mem, int idx)
 
 	if (ns->rq_reset_mode == 1) {
 		qmem->pp = ns->rq[idx]->page_pool;
+		qmem->rx_page_size = ns->rq[idx]->rx_page_size;
 		page_pool_disable_direct_recycling(qmem->pp);
 	} else {
 		qmem->rq = ns->rq[idx];
@@ -1538,6 +1613,8 @@ static const struct netdev_queue_mgmt_ops nsim_queue_mgmt_ops = {
 	.ndo_queue_start	= nsim_queue_start,
 	.ndo_queue_stop		= nsim_queue_stop,
 	.ndo_queue_get_dma_dev	= nsim_queue_get_dma_dev,
+	.ndo_validate_qcfg	= nsim_validate_qcfg,
+	.supported_params	= QCFG_RX_PAGE_SIZE,
 };
 
 static ssize_t

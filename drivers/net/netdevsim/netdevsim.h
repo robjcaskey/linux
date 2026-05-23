@@ -96,6 +96,7 @@ struct nsim_rq {
 	struct napi_struct napi;
 	struct sk_buff_head skb_queue;
 	struct page_pool *page_pool;
+	unsigned int rx_page_size;
 	struct hrtimer napi_timer;
 	call_single_data_t napi_csd;
 	struct u64_stats_sync syncp;
