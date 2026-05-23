@@ -245,9 +245,12 @@ static void io_slot_overflow_bio_end_io(struct bio *bio)
 	struct io_slot_overflow *o = container_of(bio, struct io_slot_overflow, bio);
 	struct io_slot *slot = o->slot;
 	struct io_kiocb *req = o->req;
-	int res = blk_status_to_errno(bio->bi_status);
+	struct io_slot_rw *rw = io_kiocb_to_cmd(req, struct io_slot_rw);
+	int res = (int) rw->nbytes;
 
 	io_slot_dma_sync(slot, bio, false);
+	if (bio->bi_status)
+		res = blk_status_to_errno(bio->bi_status);
 	io_slot_complete(req, res);
 
 	bio_uninit(bio);
